@@ -6,6 +6,7 @@ from __future__ import annotations
 
 ##############################################################################
 # Python imports.
+import re
 from argparse import ArgumentParser, Namespace
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +20,38 @@ from markdownify import MarkdownConverter  # type: ignore
 ##############################################################################
 # Timezime help.
 from pytz import timezone
+
+
+##############################################################################
+_IMAGE_EXTENSIONS: Final[frozenset[str]] = frozenset(
+    {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".tiff", ".tif", ".heic", ".heif"}
+)
+_AUDIO_EXTENSIONS: Final[frozenset[str]] = frozenset(
+    {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".wma", ".opus", ".amr"}
+)
+_VIDEO_EXTENSIONS: Final[frozenset[str]] = frozenset(
+    {".mp4", ".mov", ".avi", ".mkv", ".webm", ".wmv", ".m4v"}
+)
+
+
+def attachment_type_label(ext: str) -> str:
+    """Return a type label for an attachment based on its file extension."""
+    ext = ext.lower()
+    if ext in _IMAGE_EXTENSIONS:
+        return "image"
+    if ext in _AUDIO_EXTENSIONS:
+        return "audio"
+    if ext in _VIDEO_EXTENSIONS:
+        return "video"
+    if ext == ".pdf":
+        return "pdf"
+    return "attachment"
+
+
+##############################################################################
+def safe_filename(name: str) -> str:
+    """Convert a string to a safe filename by replacing problematic characters."""
+    return re.sub(r'[/\\:*?"<>|]', "-", name).strip() or "untitled"
 
 
 ##############################################################################
@@ -57,10 +90,16 @@ class EvernoteConverter(MarkdownConverter):  # type: ignore
         self.longitude = ""
         self.altitude = ""
         self.photos: list[str] = []
+        self.extra_metadata: dict[str, str] = {}
 
-    def convert_meta(self, el: Tag, text: str, convert_as_inline: bool) -> str:
+    # Fields handled explicitly and therefore excluded from extra_metadata.
+    _KNOWN_IPROPS: Final[frozenset[str]] = frozenset(
+        {"tag", "title", "created", "updated", "latitude", "longitude", "altitude"}
+    )
+
+    def convert_meta(self, el: Tag, text: str, **kwargs: object) -> str:
         """Handle meta tags."""
-        del text, convert_as_inline
+        del text
         if not isinstance(item_property := el.get("itemprop"), str) or not isinstance(
             content := el.get("content"), str
         ):
@@ -79,21 +118,17 @@ class EvernoteConverter(MarkdownConverter):  # type: ignore
             self.longitude = content
         elif item_property == "altitude":
             self.altitude = content
+        elif item_property not in self._KNOWN_IPROPS:
+            self.extra_metadata[item_property] = content
         return ""
 
-    def convert_h1(self, el: Tag, text: str, convert_as_inline: bool) -> str:
+    def convert_h1(self, el: Tag, text: str, **kwargs: object) -> str:
         """Handle h1 tags."""
-        del convert_as_inline
-        try:
-            if "noteTitle" in el["class"]:
-                return f"## {text.strip()}\n\n"
-        except KeyError:
-            pass
+        del text
         return ""
 
-    def convert_div(self, el: Tag, text: str, convert_as_inline: bool) -> str:
+    def convert_div(self, el: Tag, text: str, **kwargs: object) -> str:
         """Handle div tags."""
-        del convert_as_inline
         try:
             if "para" in el["class"]:
                 return f"{text.strip()}\n"
@@ -101,15 +136,18 @@ class EvernoteConverter(MarkdownConverter):  # type: ignore
             pass
         return ""
 
-    def convert_img(self, el: Tag, text: str, convert_as_inline: bool) -> str:
+    def convert_img(self, el: Tag, text: str, **kwargs: object) -> str:
         """Handle img tags."""
         try:
             if isinstance(photo := el["src"], str):
+                if photo.startswith("data:"):
+                    return ""  # Skip embedded data URIs (e.g. web clipper logos)
                 self.photos += [photo]
+                # Use a placeholder — the final reference is rewritten in EvernoteEntry.markdown
                 return f"![[{clean_img_name(Path(photo)).name}]]"
         except KeyError:
             pass
-        return str(super().convert_img(el, text, convert_as_inline))
+        return str(super().convert_img(el, text, **kwargs))
 
 
 ##############################################################################
@@ -139,6 +177,8 @@ class EvernoteEntry(NamedTuple):
     """The altitude of the journal entry."""
     photos: list[str]
     """The list of photos associated with the journal entry."""
+    extra_metadata: dict[str, str]
+    """Any additional Evernote metadata not covered by the standard fields (e.g. source-url)."""
 
     @classmethod
     def from_html(cls, html: str) -> EvernoteEntry:
@@ -166,63 +206,77 @@ class EvernoteEntry(NamedTuple):
             float(data_parser.longitude) if data_parser.longitude else None,
             float(data_parser.altitude) if data_parser.altitude else None,
             data_parser.photos,
+            data_parser.extra_metadata,
         )
 
     @property
     def markdown_directory(self) -> Path:
         """The directory that this entry should be created in."""
-        return Path(self.time_created.strftime("%Y/%m/%d/"))
+        return Path(".")
 
     @property
     def markdown_attachment_directory(self) -> Path:
         """The location of the attachment directory associated with this journal entry."""
-        return self.markdown_directory / "attachments"
+        return Path("attachments")
 
     @property
     def markdown_file(self) -> Path:
         """The path to the Markdown file that should be made for this journal."""
-        return self.markdown_directory / Path(
-            self.time_created.strftime("%Y-%m-%d-%H-%M-%S-%f-%Z.md")
-        )
+        date_str = self.time_created.strftime("%Y-%m-%d")
+        safe_title = safe_filename(self.title) if self.title else "untitled"
+        return Path(f"{date_str} - {safe_title}.md")
 
-    @property
-    def _front_matter_tags(self) -> str:
-        """The tags formatted for use in Markdown front matter."""
-
-        def clean(tag: str) -> str:
-            # TODO: Make the tag conversion configurable.
-            return {"sl": "secondlife"}.get(tag, tag).replace(" ", "-").replace("&", "")
-
-        return (
-            f"tags:\n  - {'\n  - '.join(clean(tag) for tag in self.tags)}"
-            if self.tags
-            else ""
-        )
+    def attachment_name(self, photo: str, index: int) -> str:
+        """Return the renamed attachment filename for a given photo."""
+        stem = self.markdown_file.stem
+        ext = clean_img_name(Path(photo)).suffix
+        label = attachment_type_label(ext)
+        # Collect all indices for attachments sharing the same type label.
+        same_type = [
+            i for i, p in enumerate(self.photos)
+            if attachment_type_label(clean_img_name(Path(p)).suffix) == label
+        ]
+        if len(same_type) == 1:
+            return f"{stem}_{label}{ext}"
+        return f"{stem}_{label}-{same_type.index(index) + 1}{ext}"
 
     @property
     def markdown(self) -> str:
         """The Evernote journal entry as a markdown document."""
 
-        # Start with the front matter.
-        front_matter = "\n".join(
-            matter
-            for matter in (
-                f"journal-time: {self.time_created}",
-                f"modified-time: {self.time_updated}",
-                f"timezone: {TIMEZONE}",
-                f"latitude: {self.latitude}" if self.latitude is not None else "",
-                f"longitude: {self.longitude}" if self.longitude is not None else "",
-                f"altitude: {self.altitude}" if self.altitude is not None else "",
-                f"photo-count: {len(self.photos)}",
-                self._front_matter_tags,
-                "original-type: html",
-            )
-            if matter
-        )
-        return (
-            f"---\n{front_matter}\n---\n\n"
-            f"# {self.time_created.strftime('%A, %-d %B %Y at %X')}\n\n{self.text}"
-        )
+        def clean_tag(tag: str) -> str:
+            # TODO: Make the tag conversion configurable.
+            return {"sl": "secondlife"}.get(tag, tag).replace(" ", "-").replace("&", "")
+
+        title = self.title or "Untitled"
+        parts = [
+            f"title: {title}",
+            "source: evernote",
+            f"created: {self.time_created.strftime('%Y-%m-%d')}",
+            f"modified: {self.time_updated.strftime('%Y-%m-%d')}",
+        ]
+        if self.tags:
+            tag_lines = "\n  - ".join(clean_tag(t) for t in self.tags)
+            parts.append(f"tags:\n  - {tag_lines}")
+        parts.append("related:")
+
+        # Append any extra Evernote metadata (e.g. source-url from web clipper).
+        # Keys that would collide with standard frontmatter fields are prefixed with "evernote-".
+        _standard_keys = {"title", "source", "created", "modified", "tags", "related"}
+        for key, value in self.extra_metadata.items():
+            safe_key = f"evernote-{key}" if key in _standard_keys else key
+            parts.append(f"{safe_key}: {value}")
+
+        front_matter = "\n".join(parts)
+
+        # Replace Obsidian-style placeholders with standard markdown attachment refs.
+        text = self.text
+        for i, photo in enumerate(self.photos):
+            orig_name = clean_img_name(Path(photo)).name
+            new_name = self.attachment_name(photo, i)
+            text = text.replace(f"![[{orig_name}]]", f"![](./attachments/{new_name})")
+
+        return f"---\n{front_matter}\n---\n\n# {title}\n\n{text}"
 
 
 ##############################################################################
@@ -250,6 +304,57 @@ def get_args() -> Namespace:
 
 
 ##############################################################################
+def _clean_notebook_path(notebook: Path) -> Path:
+    """Strip trailing periods and spaces from each component of a notebook path.
+
+    Evernote's HTML export appends a trailing period to folder names (e.g. "01. INBOX.").
+    """
+    if not notebook.parts:
+        return notebook
+    return Path(*[part.rstrip(". ") or part for part in notebook.parts])
+
+
+##############################################################################
+def _orphan_attachments(source: Path, entry: "EvernoteEntry") -> list[tuple[Path, str]]:
+    """Return (source_path, new_filename) pairs for files in the *files/ directory
+    that are not already referenced via <img> tags in the HTML.
+
+    Evernote stores attached PDFs and other files in a sibling directory named
+    "{note-stem} files/" without any <img> reference in the HTML body, so they
+    are invisible to the HTML parser. This function discovers them.
+    """
+    files_dir = source.parent / (source.stem + " files")
+    if not files_dir.is_dir():
+        return []
+
+    handled_names = {Path(p).name for p in entry.photos}
+    orphans = sorted(
+        f for f in files_dir.iterdir()
+        if f.is_file() and f.name not in handled_names
+    )
+    if not orphans:
+        return []
+
+    stem = entry.markdown_file.stem
+    type_counts: dict[str, int] = {}
+    for f in orphans:
+        label = attachment_type_label(f.suffix.lower())
+        type_counts[label] = type_counts.get(label, 0) + 1
+
+    type_seen: dict[str, int] = {}
+    result = []
+    for f in orphans:
+        label = attachment_type_label(f.suffix.lower())
+        type_seen[label] = type_seen.get(label, 0) + 1
+        if type_counts[label] == 1:
+            new_name = f"{stem}_{label}{f.suffix}"
+        else:
+            new_name = f"{stem}_{label}-{type_seen[label]}{f.suffix}"
+        result.append((f, new_name))
+    return result
+
+
+##############################################################################
 def export(evernote: Path, daily: Path) -> None:
     """Export the Evernote files to Markdown-based daily notes.
 
@@ -257,27 +362,45 @@ def export(evernote: Path, daily: Path) -> None:
         evernote: The source Evernote location.
         daily: The target daily location.
     """
-    for source in evernote.glob("*.html"):
+    for source in evernote.rglob("*.html"):
         if source.name != "Evernote_index.html":
             # Get the entry from the Evernote export.
             entry = EvernoteEntry.from_html(source.read_text())
-            # Figure out the path to the output file.
-            markdown = daily / entry.markdown_file
-            # Ensure its directory exists so we can actually write the file.
+            # Preserve the notebook folder structure, stripping trailing periods
+            # that Evernote appends to exported folder names.
+            notebook = _clean_notebook_path(source.parent.relative_to(evernote))
+            # Find files in the *files/ directory not referenced in the HTML.
+            orphans = _orphan_attachments(source, entry)
+            # Build the note content, appending links to any orphan attachments.
+            content = entry.markdown
+            if orphans:
+                links = []
+                for _, new_name in orphans:
+                    label = attachment_type_label(Path(new_name).suffix.lower())
+                    if label == "image":
+                        links.append(f"![](./attachments/{new_name})")
+                    else:
+                        links.append(f"[{new_name}](./attachments/{new_name})")
+                content = content + "\n\n" + "\n\n".join(links)
+            # Figure out the path to the output file and write it.
+            markdown = daily / notebook / entry.markdown_file
             markdown.parent.mkdir(parents=True, exist_ok=True)
-            markdown.write_text(entry.markdown)
-            print(f"Exported {entry.time_created}")
-            # If the entry has photos too...
-            if entry.photos:
-                # ...copy them to the attachment directory.
-                (attachments := (daily / entry.markdown_attachment_directory)).mkdir(
+            markdown.write_text(content)
+            print(f"Exported {markdown.relative_to(daily)}")
+            if entry.photos or orphans:
+                (attachments := (daily / notebook / entry.markdown_attachment_directory)).mkdir(
                     parents=True, exist_ok=True
                 )
-                for photo in entry.photos:
-                    print(f"\tAttaching {photo}")
-                    (attachments / clean_img_name(Path(photo)).name).write_bytes(
-                        (evernote / photo).read_bytes()
+                for i, photo in enumerate(entry.photos):
+                    new_name = entry.attachment_name(photo, i)
+                    print(f"\tAttaching {new_name}")
+                    # Photos are referenced relative to the source HTML file's directory.
+                    (attachments / new_name).write_bytes(
+                        (source.parent / photo).read_bytes()
                     )
+                for orphan_path, new_name in orphans:
+                    print(f"\tAttaching {new_name}")
+                    (attachments / new_name).write_bytes(orphan_path.read_bytes())
 
 
 ##############################################################################
